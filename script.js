@@ -232,17 +232,47 @@ function makeElement(tag, className, text) {
 }
 
 
+
 function renderResult(container, emptyContainer, record, analysis, type) {
   emptyContainer.classList.add('hidden');
   container.replaceChildren();
   container.classList.remove('hidden');
 
+  const backend = type === 'URL'
+    ? analysis.backendResult
+    : null;
+
+  const threatIntel = backend?.threat_intelligence;
+
+  const isConfirmedUnsafe = threatIntel?.status === 'unsafe';
+  const intelUnavailable = ['error', 'unavailable', 'not_configured']
+    .includes(threatIntel?.status);
+
+  const isUrl = type === 'URL';
+
+  // RESULT HEADER
   const top = makeElement('div', 'result-topline');
-  top.append(makeElement('span', `classification ${riskClass(analysis.classification)}`, `● ${analysis.classification}`));
+
+  top.append(
+    makeElement(
+      'span',
+      `classification ${riskClass(analysis.classification)}`,
+      `● ${analysis.classification}`
+    )
+  );
 
   const score = makeElement('span', 'score-label');
-  score.append(document.createTextNode('Heuristic risk score '));
-  score.append(makeElement('strong', '', `${analysis.score}/100`));
+
+  score.append(
+    document.createTextNode(
+      isUrl ? 'Combined risk score ' : 'Heuristic risk score '
+    )
+  );
+
+  score.append(
+    makeElement('strong', '', `${analysis.score}/100`)
+  );
+
   top.append(score);
   container.append(top);
 
@@ -258,13 +288,13 @@ function renderResult(container, emptyContainer, record, analysis, type) {
       ? 'Potential phishing message'
       : 'Likely legitimate message';
 
-    const prediction = makeElement(
-      'div',
-      `recommendation ${analysis.mlPrediction === 'phishing' ? 'warning' : ''}`,
-      predictionLabel
+    mlSection.append(
+      makeElement(
+        'div',
+        `recommendation ${analysis.mlPrediction === 'phishing' ? 'warning' : ''}`,
+        predictionLabel
+      )
     );
-
-    mlSection.append(prediction);
 
     mlSection.append(
       makeElement(
@@ -285,12 +315,12 @@ function renderResult(container, emptyContainer, record, analysis, type) {
     container.append(mlSection);
   }
 
-  // EXISTING HEURISTIC METER
+  // RISK METER
   const meter = makeElement('div', 'meter-wrap');
   const meterHeading = makeElement('div', 'meter-heading');
 
   meterHeading.append(
-    makeElement('span', '', 'HEURISTIC RISK LEVEL'),
+    makeElement('span', '', isUrl ? 'COMBINED RISK LEVEL' : 'HEURISTIC RISK LEVEL'),
     makeElement('span', '', `${analysis.score}%`)
   );
 
@@ -306,11 +336,84 @@ function renderResult(container, emptyContainer, record, analysis, type) {
     fill.style.width = `${analysis.score}%`;
   });
 
-  if (type === 'URL') {
-    const item = makeElement('p', 'result-item', record.item);
-    container.append(item);
+  // URL DETAILS
+  if (isUrl) {
+    container.append(
+      makeElement('p', 'result-item', record.item)
+    );
+
+    // GOOGLE SAFE BROWSING
+    const intelSection = makeElement('div', 'ml-result-section');
+
+    intelSection.append(
+      makeElement(
+        'p',
+        'result-section-title',
+        'GOOGLE SAFE BROWSING'
+      )
+    );
+
+    let intelLabel;
+    let intelMessage;
+
+    if (isConfirmedUnsafe) {
+      intelLabel = 'Known threat detected';
+      intelMessage = `Google Safe Browsing identified: ${
+        (threatIntel.threats || []).join(', ') || 'Potential threat'
+      }.`;
+    } else if (threatIntel?.status === 'no_match') {
+      intelLabel = 'No known threats matched';
+      intelMessage =
+        'Google Safe Browsing returned no matching threat records. This does not guarantee that the URL is safe.';
+    } else if (intelUnavailable) {
+      intelLabel = 'Reputation check unavailable';
+      intelMessage =
+        'Google Safe Browsing could not complete the reputation check. The URL has not been verified as safe.';
+    } else {
+      intelLabel = 'Reputation status unknown';
+      intelMessage =
+        'No confirmed reputation result is available for this URL.';
+    }
+
+    intelSection.append(
+      makeElement(
+        'div',
+        `recommendation ${isConfirmedUnsafe || intelUnavailable ? 'warning' : ''}`,
+        intelLabel
+      )
+    );
+
+    intelSection.append(
+      makeElement('p', 'result-note', intelMessage)
+    );
+
+    container.append(intelSection);
+
+    // STATIC BACKEND ANALYSIS
+    if (backend) {
+      const staticSection = makeElement('div', 'ml-result-section');
+
+      staticSection.append(
+        makeElement(
+          'p',
+          'result-section-title',
+          'BACKEND STATIC ANALYSIS'
+        )
+      );
+
+      staticSection.append(
+        makeElement(
+          'p',
+          'result-note',
+          `Backend score: ${backend.score}/100 · ${backend.classification}`
+        )
+      );
+
+      container.append(staticSection);
+    }
   }
 
+  // OBSERVED INDICATORS
   container.append(
     makeElement('p', 'result-section-title', 'OBSERVED INDICATORS')
   );
@@ -319,7 +422,11 @@ function renderResult(container, emptyContainer, record, analysis, type) {
 
   if (!analysis.findings.length) {
     list.append(
-      makeElement('li', 'no-finding', 'No indicators from this small set of rules were matched.')
+      makeElement(
+        'li',
+        'no-finding',
+        'No indicators from this analysis were matched.'
+      )
     );
   } else {
     analysis.findings.forEach((finding) => {
@@ -329,11 +436,16 @@ function renderResult(container, emptyContainer, record, analysis, type) {
 
   container.append(list);
 
-  const recommendation = analysis.score >= 60
-    ? 'Avoid opening the link or replying. Verify the sender or destination through a known, independent channel.'
-    : analysis.score >= 30
-      ? 'Pause and inspect the exact sender or domain. Do not share credentials or one-time codes, and confirm unexpected requests separately.'
-      : 'No strong warning signs matched these simple rules. This does not prove the item is safe; use your normal security checks.';
+  // RECOMMENDATION
+  const recommendation = isConfirmedUnsafe
+    ? 'Google Safe Browsing identified this URL as a known threat. Avoid opening it.'
+    : intelUnavailable
+      ? 'The reputation check is incomplete. Do not treat this result as a verified safety assessment.'
+      : analysis.score >= 60
+        ? 'Avoid opening the link. Verify the destination through a known, independent channel.'
+        : analysis.score >= 30
+          ? 'Pause and inspect the domain. Do not share credentials or one-time codes.'
+          : 'No strong warning signs were detected. This does not prove the URL is safe.';
 
   container.append(
     makeElement('p', 'result-section-title', 'RECOMMENDED ACTION')
@@ -347,8 +459,8 @@ function renderResult(container, emptyContainer, record, analysis, type) {
     makeElement(
       'p',
       'result-note',
-      type === 'URL'
-        ? 'This local heuristic result is not a live reputation check or a safety guarantee.'
+      isUrl
+        ? 'Combined assessment uses local heuristic analysis and available backend threat intelligence. A missing reputation match is not a safety guarantee.'
         : 'This local phrase check and educational ML model may miss context or incorrectly flag ordinary language.'
     )
   );
@@ -377,6 +489,7 @@ function setScanning(container, emptyContainer, actionText) {
   state.append(progress);
   container.append(state);
 }
+
 
 
 async function handleUrlSubmit(event) {
@@ -418,25 +531,37 @@ async function handleUrlSubmit(event) {
     });
 
     const backendResult = await response.json();
+    console.log("CYBERSHIELD BACKEND RESULT:", backendResult);
 
     if (!response.ok) {
-      throw new Error(backendResult.error || 'URL analysis failed');
+      throw new Error(
+        backendResult.error || 'URL analysis failed'
+      );
     }
 
-    // Preserve your existing URL heuristic analysis.
+    // Run existing heuristic analysis.
     const analysis = analyzeUrl(normalized.value);
-    // Add backend URL analysis to the existing results.
-analysis.backendResult = backendResult;
-analysis.score = Math.max(analysis.score, backendResult.score);
-analysis.classification = getClassification(analysis.score);
 
-analysis.findings = [
-  ...analysis.findings,
-  ...backendResult.findings
-];
-
-    // Attach backend analysis.
+    // Attach backend results.
     analysis.backendResult = backendResult;
+
+    // Combine risk scores.
+    analysis.score = Math.max(
+      analysis.score,
+      backendResult.score
+    );
+
+    analysis.classification = getClassification(
+      analysis.score
+    );
+
+    // Combine findings without exact duplicates.
+    analysis.findings = [
+      ...new Set([
+        ...analysis.findings,
+        ...(backendResult.findings || [])
+      ])
+    ];
 
     const record = createHistoryRecord(
       'URL',
@@ -455,7 +580,7 @@ analysis.findings = [
     saveHistory(record);
 
     showToast(
-      `URL analysis complete · ${analysis.classification.toLowerCase()} heuristic result`,
+      `URL analysis complete · ${analysis.classification.toLowerCase()} risk`,
       analysis.score >= 60 ? 'warning' : ''
     );
 

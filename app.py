@@ -1,11 +1,16 @@
+from urllib import response
 
+from dotenv import load_dotenv
+
+import os
+import requests
 from urllib.parse import urlparse
 import ipaddress
 import re
 from flask import Flask, jsonify, request, send_from_directory
 from pathlib import Path
 import joblib
-
+load_dotenv()
 app = Flask(__name__)
 
 # Project directory
@@ -45,6 +50,7 @@ def health():
 
 
 # URL analysis endpoint (AI integration comes later)
+
 @app.route("/api/analyze/url", methods=["POST"])
 def analyze_url():
     data = request.get_json(silent=True) or {}
@@ -73,18 +79,18 @@ def analyze_url():
         score += points
         findings.append(finding)
 
-    # HTTPS check
+    # Existing HTTPS check
     if parsed.scheme.lower() != "https":
         add(15, "The URL does not use HTTPS encryption.")
 
-    # IP address host check
+    # Existing IP address check
     try:
         ipaddress.ip_address(hostname)
         add(25, "The URL uses an IP address instead of a conventional domain.")
     except ValueError:
         pass
 
-    # Shortened URL check
+    # Existing shortener check
     shorteners = [
         "bit.ly", "tinyurl.com", "t.co",
         "goo.gl", "cutt.ly", "is.gd"
@@ -94,7 +100,7 @@ def analyze_url():
            for domain in shorteners):
         add(20, "The URL uses a known link-shortening service.")
 
-    # Suspicious wording in hostname or path
+    # Existing suspicious wording check
     suspicious_words = [
         "login", "verify", "account", "secure",
         "update", "password", "banking", "confirm"
@@ -102,23 +108,102 @@ def analyze_url():
 
     combined = (hostname + parsed.path).lower()
 
-    matched_words = [word for word in suspicious_words if word in combined]
+    matched_words = [
+        word for word in suspicious_words if word in combined
+    ]
 
     if matched_words:
         add(10, "The URL contains account-related or verification-related wording.")
 
-    # Excessive subdomains
+    # Existing subdomain check
     if len(hostname.split(".")) > 4:
         add(15, "The hostname contains an unusually large number of subdomains.")
 
-    # Unusually long URL
+    # Existing URL length check
     if len(url) > 100:
         add(10, "The URL is unusually long.")
 
-    # @ symbol
+    # Existing @ symbol check
     if "@" in url:
         add(20, "The URL contains an @ symbol, which can obscure the intended destination.")
 
+    # Google Safe Browsing reputation check
+    api_key = os.getenv("GOOGLE_SAFE_BROWSING_API_KEY")
+    print("API key loaded:", bool(api_key))
+
+    threat_intelligence = {
+        "provider": "Google Safe Browsing",
+        "status": "unavailable",
+        "threats": []
+    }
+
+    if api_key:
+        print("Safe Browsing API key loaded:", bool(api_key))
+        try:
+            response = requests.post(
+                "https://safebrowsing.googleapis.com/v4/threatMatches:find",
+                params={"key": api_key},
+                json={
+                    "client": {
+                        "clientId": "cybershield-ai",
+                        "clientVersion": "1.0"
+                    },
+                    "threatInfo": {
+                        "threatTypes": [
+                            "MALWARE",
+                            "SOCIAL_ENGINEERING",
+                            "UNWANTED_SOFTWARE",
+                            "POTENTIALLY_HARMFUL_APPLICATION"
+                        ],
+                        "platformTypes": ["ANY_PLATFORM"],
+                        "threatEntryTypes": ["URL"],
+                        "threatEntries": [{"url": url}]
+                    }
+                },
+                timeout=8
+            )
+
+            response.raise_for_status()
+            result = response.json()
+            threats = result.get("matches", [])
+            print("Google Safe Browsing HTTP status:", response.status_code)
+
+            if not threats:
+                threat_intelligence["status"] = "no_match"
+                print("Google Safe Browsing: No known threats matched.")
+
+            if threats:
+                threat_types = sorted({
+                    threat["threatType"]
+                    for threat in threats
+                    if "threatType" in threat
+                })
+
+                threat_intelligence = {
+                    "provider": "Google Safe Browsing",
+                    "status": "unsafe",
+                    "threats": threat_types
+                }
+
+                score = 100
+                findings.append(
+                    "Google Safe Browsing identified this URL as a known threat."
+                )
+
+        except requests.HTTPError as e:
+            print("Google Safe Browsing HTTP error:", e.response.status_code)
+            print("Google response:", e.response.text)
+            threat_intelligence["status"] = "error"
+        except requests.RequestException as e:
+            print("Google Safe Browsing connection error:", str(e))
+            threat_intelligence["status"] = "error"
+        except ValueError:
+            threat_intelligence["status"] = "error"
+
+    else:
+        threat_intelligence["status"] = "not_configured"
+
+    # Final risk classification
     score = min(score, 100)
 
     if score >= 60:
@@ -134,8 +219,12 @@ def analyze_url():
         "score": score,
         "classification": classification,
         "findings": findings,
-        "analysis_type": "Static URL analysis",
-        "warning": "This analysis does not visit the website or verify its live reputation. A low score does not guarantee safety."
+        "analysis_type": "Static analysis + Google Safe Browsing",
+        "threat_intelligence": threat_intelligence,
+        "warning": (
+            "A URL not found in Google's database is not guaranteed safe. "
+            "The reputation check may be unavailable if the API cannot be reached."
+        )
     })
 
 # Message analysis endpoint (AI integration comes later)
